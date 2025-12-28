@@ -1,0 +1,172 @@
+static_resources:
+  listeners:
+    - name: listener_0
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 8080 }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: ingress_http
+                http_filters:
+                  # 1. Lua 过滤器：解析 JWT 并在缺失时打上标记
+                  - name: envoy.filters.http.lua
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+                      inline_code: |
+                        -- 手动定义 Base64 解码函数 (适用于标准 Envoy Lua)
+                        local b = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+                        function base64_decode(data)
+                            data = string.gsub(data, '[^'..b..'=]', '')
+                            return (data:gsub('.', function(x)
+                                if (x == '=') then return '' end
+                                local r, f = '', (b:find(x) - 1)
+                                for i = 6, 1, -1 do
+                                    r = r .. (f % 2 ^ i - f % 2 ^ (i - 1) > 0 and '1' or '0')
+                                end
+                                return r
+                            end):gsub('%d%d%d?%d?%d?%d?%d?%d?', function(x)
+                                if (#x ~= 8) then return '' end
+                                local c = 0
+                                for i = 1, 8 do
+                                    c = c + (x:sub(i, i) == '1' and 2 ^ (8 - i) or 0)
+                                end
+                                return string.char(c)
+                            end))
+                        end
+                        function envoy_on_request(request_handle)
+                          local auth_header = request_handle:headers():get("authorization")
+                          local jwt_found = false
+                          
+                          if auth_header and string.sub(auth_header, 1, 7) == "Bearer " then
+                            local jwt = string.sub(auth_header, 8)
+                            local payload_b64 = string.match(jwt, ".-%.(.-)%.")
+                            request_handle:logInfo("LUA: payload_b64: " .. payload_b64)
+                            if payload_b64 then
+                              -- Base64URL 兼容处理
+                              payload_b64 = string.gsub(payload_b64, "-", "+")
+                              payload_b64 = string.gsub(payload_b64, "_", "/")
+                              local rem = #payload_b64 % 4
+                              if rem > 0 then payload_b64 = payload_b64 .. string.rep("=", 4 - rem) end
+                              request_handle:logInfo("LUA: payload_b64: " .. payload_b64)
+                              -- 使用手动定义的函数进行解码
+                              local status, payload = pcall(base64_decode, payload_b64)
+                              request_handle:logInfo("LUA: status: " .. tostring(status))
+                              request_handle:logInfo("LUA: payload: " .. tostring(payload))
+                              if status and payload then
+                                local region = string.match(payload, '"region"%s*:%s*"([^"]+)"')
+                                if region then
+                                  request_handle:headers():replace("x-region", region)
+                                  request_handle:clearRouteCache()
+                                  jwt_found = true -- 成功解析 JWT
+                                end
+                              end
+                            end
+                          end
+
+                          -- 如果没有找到有效的 JWT，设置动态元数据告知 ext_authz 需要运行
+                          if not jwt_found then
+                            -- 设置路径为 envoy.filters.http.lua -> need_ext_auth = true
+                            request_handle:streamInfo():dynamicMetadata():set("envoy.filters.http.lua", "need_ext_auth", true)
+                          end
+                        end
+
+                  # 2. 外部授权：修复元数据匹配器
+                  - name: envoy.filters.http.ext_authz
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+                      
+                      # 关键修复点：只有当元数据匹配时，该过滤器才启用
+                      filter_enabled_metadata:
+                        filter: "envoy.filters.http.lua" # 产生元数据的过滤器名
+                        path:
+                          - key: "need_ext_auth"         # 修复了你报错的 Path 缺失问题
+                        value:
+                          bool_match: true               # 如果该值为 true，则启用 ext_authz
+                      
+                      http_service:
+                        server_uri:
+                          uri: "http://host.docker.internal:5000/auth"
+                          cluster: service_a
+                          timeout: 0.5s # 建议设置一个合理的超时，防止 Service A 拖慢整体响应
+                        authorization_request:
+                          allowed_headers:
+                            patterns: [{ exact: "authorization" }]
+                        authorization_response:
+                          allowed_upstream_headers:
+                            patterns: [{ exact: "x-region" }, { exact: "x-company" }]
+                      clear_route_cache: true
+                      failure_mode_allow: false
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                route_config:
+                  name: local_route
+                  virtual_hosts:
+                    - name: backend
+                      domains: ["*"]
+                      routes:
+                        # 路由规则：根据 Header 中的 x-region 转发到不同区域的集群
+                        - match: { prefix: "/", headers: [{ name: "x-region", string_match: { exact: "cn" } }] }
+                          route: { cluster: cluster_region_cn }
+                        - match: { prefix: "/", headers: [{ name: "x-region", string_match: { exact: "us" } }] }
+                          route: { cluster: cluster_region_us }
+                        # 默认路由
+                        - match: { prefix: "/" }
+                          route: { cluster: cluster_default }
+  clusters:
+    # 服务 A (外部授权服务)
+    - name: service_a
+      connect_timeout: 0.25s
+      type: LOGICAL_DNS # 改为 LOGICAL_DNS 以便解析 host.docker.internal
+      load_assignment:
+        cluster_name: service_a
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address: { socket_address: { address: host.docker.internal, port_value: 5000 } }
+
+    # JWT 服务 (用于获取 JWKS 或 验证)
+    - name: cluster_auth_server
+      connect_timeout: 2s
+      type: LOGICAL_DNS
+      load_assignment:
+        cluster_name: cluster_auth_server
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address: { socket_address: { address: host.docker.internal, port_value: 5001 } }
+
+    # 中国区后端
+    - name: cluster_region_cn
+      connect_timeout: 0.5s
+      type: LOGICAL_DNS
+      load_assignment:
+        cluster_name: cluster_region_cn
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address: { socket_address: { address: host.docker.internal, port_value: 8081 } }
+
+    # 美国区后端
+    - name: cluster_region_us
+      connect_timeout: 0.5s
+      type: LOGICAL_DNS
+      load_assignment:
+        cluster_name: cluster_region_us
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address: { socket_address: { address: host.docker.internal, port_value: 9081 } }
+
+    # 默认备用后端
+    - name: cluster_default
+      connect_timeout: 0.5s
+      type: STRICT_DNS
+      load_assignment:
+        cluster_name: cluster_default
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address: { socket_address: { address: host.docker.internal, port_value: 7081 } }
